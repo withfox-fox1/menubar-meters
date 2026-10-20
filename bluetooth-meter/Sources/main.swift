@@ -253,6 +253,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var snapshot: BluetoothSnapshot?
     private var isMenuOpen = false
     private var lastRepair = Date.distantPast
+    private var pendingRecreate: DispatchWorkItem?
+    private var recreateAfterMenuCloses = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         menu.delegate = self
@@ -267,8 +269,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         timer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
             self?.refreshBattery()
         }
+        // 外部ディスプレイの接続・スリープ復帰後、追加ディスプレイ側の項目幅だけが古いまま残り、
+        // テキストが右隣の項目に重なることがある（2026-10-20 実測。主ディスプレイ側は正常なため
+        // repairIfStuck では検出できず、再起動で解消）。画面構成が変わったら項目を作り直す
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(screensChanged),
+            name: NSApplication.didChangeScreenParametersNotification, object: nil)
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self, selector: #selector(screensChanged),
+            name: NSWorkspace.didWakeNotification, object: nil)
         update()
         refreshBattery()
+    }
+
+    @objc private func screensChanged() {
+        // 通知は短時間に連続して届くため、落ち着いてから 1 回だけ作り直す
+        pendingRecreate?.cancel()
+        let work = DispatchWorkItem { [weak self] in self?.recreateStatusItem() }
+        pendingRecreate = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2, execute: work)
     }
 
     @objc private func deviceConnected(_ notification: IOBluetoothUserNotification, device: IOBluetoothDevice) {
@@ -340,6 +359,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard Date().timeIntervalSince(lastRepair) > 60 else { return }
         lastRepair = Date()
         NSLog("BluetoothMeter: status item stuck (window \(window.frame.width)pt, length \(statusItem.length)pt); recreating")
+        recreateStatusItem()
+    }
+
+    private func recreateStatusItem() {
+        // メニュー表示中に作り直すとメニューが閉じるため、閉じた後に回す
+        guard !isMenuOpen else {
+            recreateAfterMenuCloses = true
+            return
+        }
         NSStatusBar.system.removeStatusItem(statusItem)
         installStatusItem()
         update()
@@ -351,7 +379,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func menuDidClose(_ menu: NSMenu) {
         isMenuOpen = false
-        update()
+        if recreateAfterMenuCloses {
+            recreateAfterMenuCloses = false
+            // メニューを閉じる処理が終わってから作り直す
+            DispatchQueue.main.async { [weak self] in self?.recreateStatusItem() }
+        } else {
+            update()
+        }
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
