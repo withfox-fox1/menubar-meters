@@ -343,6 +343,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var lastInfo: BatteryInfo?
     private var appearanceObservation: NSKeyValueObservation?
     private let lowPower = LowPowerModeController()
+    private var lastAppearanceName: NSAppearance.Name?
+
+    private static func appearanceName(_ view: NSView) -> NSAppearance.Name? {
+        view.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua])
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -368,9 +373,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         NotificationCenter.default.addObserver(forName: .NSProcessInfoPowerStateDidChange, object: nil, queue: .main) { [weak self] _ in
             self?.update()
         }
-        // 低電力モード中は非テンプレート画像のため、メニューバーのライト/ダーク切替時に描き直す
-        appearanceObservation = statusItem.button?.observe(\.effectiveAppearance) { [weak self] _, _ in
-            DispatchQueue.main.async { self?.update() }
+        // 低電力モード中は非テンプレート画像のため、メニューバーのライト/ダーク切替時に描き直す。
+        // effectiveAppearance の KVO は画像差し替えに伴う再レイアウトでも発火するため、
+        // 値が実際に変わったときだけ描き直す（無条件に update() すると無限ループになる）
+        lastAppearanceName = statusItem.button.flatMap { Self.appearanceName($0) }
+        appearanceObservation = statusItem.button?.observe(\.effectiveAppearance) { [weak self] button, _ in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                let name = Self.appearanceName(button)
+                guard name != self.lastAppearanceName else { return }
+                self.lastAppearanceName = name
+                self.update()
+            }
         }
 
         // 残り時間の推定値は通知なしで変わるため定期更新も行う
