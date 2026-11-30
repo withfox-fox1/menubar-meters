@@ -19,6 +19,8 @@ struct BatteryInfo {
     var adapterWatts: Int?
     /// 低電力モードが現在有効か（「バッテリー使用時のみ」設定で電源接続中なら false）
     var lowPowerMode = false
+    /// お出かけモード（pmset disablesleep = 1。フタを閉じてもスリープしない）が有効か
+    var sleepDisabled = false
 
     static func current(estimator: CurrentEstimator) -> BatteryInfo? {
         guard let blob = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
@@ -224,14 +226,21 @@ enum StatusImageRenderer {
         let icon = batteryIcon(info)
         let iconSize = icon?.size ?? .zero
         let gap: CGFloat = 4
-        let width = iconSize.width + gap + textWidth
+        // お出かけモード中は電池アイコンの左に人のマークを出し、消し忘れに気づけるようにする
+        let odekake = info.sleepDisabled ? odekakeIcon(colored: colored) : nil
+        let odekakeWidth = odekake.map { $0.size.width + 2 } ?? 0
+        let width = odekakeWidth + iconSize.width + gap + textWidth
 
         let image = NSImage(size: NSSize(width: width, height: height), flipped: false) { _ in
+            if let odekake {
+                let y = (height - odekake.size.height) / 2
+                odekake.draw(in: NSRect(x: 0, y: y, width: odekake.size.width, height: odekake.size.height))
+            }
             if let icon {
                 let y = (height - iconSize.height) / 2
-                icon.draw(in: NSRect(x: 0, y: y, width: iconSize.width, height: iconSize.height))
+                icon.draw(in: NSRect(x: odekakeWidth, y: y, width: iconSize.width, height: iconSize.height))
             }
-            let x = iconSize.width + gap
+            let x = odekakeWidth + iconSize.width + gap
             let lineHeight = height / 2
             // 各行を半分の高さに収め、上下に詰めて配置する
             top.draw(in: NSRect(x: x, y: lineHeight - 1.5, width: textWidth, height: lineHeight + 1.5))
@@ -241,6 +250,15 @@ enum StatusImageRenderer {
         // 通常時はテンプレート画像にしてライト/ダーク・壁紙色に自動追従させる
         image.isTemplate = !colored
         return image
+    }
+
+    private static func odekakeIcon(colored: Bool) -> NSImage? {
+        var config = NSImage.SymbolConfiguration(pointSize: 12, weight: .semibold)
+        if colored {
+            config = config.applying(.init(paletteColors: [.labelColor]))
+        }
+        return NSImage(systemSymbolName: "figure.walk", accessibilityDescription: "お出かけモード")?
+            .withSymbolConfiguration(config)
     }
 
     private static func batteryIcon(_ info: BatteryInfo) -> NSImage? {
@@ -266,25 +284,58 @@ enum StatusImageRenderer {
     }
 }
 
-// MARK: - 低電力モードの切替
+// MARK: - pmset 設定の切替（低電力モード・お出かけモード）
 
-/// `pmset -a lowpowermode 0|1` で低電力モードを切り替える（root 権限が必要）。
+/// `pmset -a <setting> 0|1` で設定を切り替える（root 権限が必要）。
 /// 初回のみ管理者パスワードを求め、この2コマンドだけをパスワードなしで実行できる
-/// sudoers 設定（/etc/sudoers.d/batterymeter-lowpower）を追加する。以降は `sudo -n` で即時に切り替える。
-final class LowPowerModeController {
-    static let sudoersPath = "/etc/sudoers.d/batterymeter-lowpower"
-    private let queue = DispatchQueue(label: "BatteryMeter.LowPowerMode")
+/// sudoers 設定を追加する。以降は `sudo -n` で即時に切り替える。
+///   低電力モード:   lowpowermode → /etc/sudoers.d/batterymeter-lowpower
+///   お出かけモード: disablesleep → /etc/sudoers.d/batterymeter-odekake
+final class PmsetToggle {
+    let setting: String
+    let sudoersPath: String
+    let label: String
+    private let queue: DispatchQueue
+
+    init(setting: String, sudoersPath: String, label: String) {
+        self.setting = setting
+        self.sudoersPath = sudoersPath
+        self.label = label
+        queue = DispatchQueue(label: "BatteryMeter.pmset.\(setting)")
+    }
 
     /// completion はメインスレッドで呼ばれる。失敗時はエラーメッセージ、成功・キャンセル時は nil
     func set(enabled: Bool, completion: @escaping (String?) -> Void) {
         let value = enabled ? "1" : "0"
         queue.async {
-            let ok = Self.run("/usr/bin/sudo", ["-n", "/usr/bin/pmset", "-a", "lowpowermode", value]) == 0
+            let ok = Self.run("/usr/bin/sudo", ["-n", "/usr/bin/pmset", "-a", self.setting, value]) == 0
             DispatchQueue.main.async {
                 // 許可設定がまだない（または壊れている）場合は、設定の追加と切替を1回の認証で行う。
                 // NSAppleScript はメインスレッドで使う
-                completion(ok ? nil : Self.installSudoersAndSet(value))
+                completion(ok ? nil : self.installSudoersAndSet(value))
             }
+        }
+    }
+
+    /// お出かけモード（disablesleep）が有効か。`pmset -g` の SleepDisabled 行を読む（root 不要）
+    static func isSleepDisabled() -> Bool {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/pmset")
+        process.arguments = ["-g"]
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        process.standardError = FileHandle.nullDevice
+        do {
+            try process.run()
+        } catch {
+            return false
+        }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        let text = String(decoding: data, as: UTF8.self)
+        return text.split(separator: "\n").contains { line in
+            let parts = line.split(whereSeparator: { $0 == " " || $0 == "\t" })
+            return parts.count >= 2 && parts[0] == "SleepDisabled" && parts[1] == "1"
         }
     }
 
@@ -304,13 +355,13 @@ final class LowPowerModeController {
         }
     }
 
-    private static func installSudoersAndSet(_ value: String) -> String? {
+    private func installSudoersAndSet(_ value: String) -> String? {
         let user = NSUserName()
         // ユーザー名は sudoers・シェルに埋め込むため、想定外の文字を含む場合は中止する
         guard !user.isEmpty, user.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || "._-".contains($0)) }) else {
             return "ユーザー名に想定外の文字が含まれているため、自動設定できません。"
         }
-        let rule = "\(user) ALL=(root) NOPASSWD: /usr/bin/pmset -a lowpowermode 0, /usr/bin/pmset -a lowpowermode 1"
+        let rule = "\(user) ALL=(root) NOPASSWD: /usr/bin/pmset -a \(setting) 0, /usr/bin/pmset -a \(setting) 1"
         let script = [
             "set -e",
             "tmp=$(/usr/bin/mktemp)",
@@ -318,12 +369,12 @@ final class LowPowerModeController {
             "/usr/bin/printf '%s\\n' '\(rule)' > \"$tmp\"",
             "/usr/sbin/visudo -cf \"$tmp\" >/dev/null",
             "/usr/bin/install -m 0440 -o root -g wheel \"$tmp\" \(sudoersPath)",
-            "/usr/bin/pmset -a lowpowermode \(value)",
+            "/usr/bin/pmset -a \(setting) \(value)",
         ].joined(separator: "\n")
         let escaped = script
             .replacingOccurrences(of: "\\", with: "\\\\")
             .replacingOccurrences(of: "\"", with: "\\\"")
-        let source = "do shell script \"\(escaped)\" with prompt \"BatteryMeter が低電力モードを切り替えるための許可設定を追加します（初回のみ）。\" with administrator privileges"
+        let source = "do shell script \"\(escaped)\" with prompt \"BatteryMeter が\(label)を切り替えるための許可設定を追加します（初回のみ）。\" with administrator privileges"
         var errorInfo: NSDictionary?
         _ = NSAppleScript(source: source)?.executeAndReturnError(&errorInfo)
         guard let errorInfo else { return nil }
@@ -342,7 +393,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let estimator = CurrentEstimator()
     private var lastInfo: BatteryInfo?
     private var appearanceObservation: NSKeyValueObservation?
-    private let lowPower = LowPowerModeController()
+    private let lowPower = PmsetToggle(setting: "lowpowermode", sudoersPath: "/etc/sudoers.d/batterymeter-lowpower", label: "低電力モード")
+    private let odekake = PmsetToggle(setting: "disablesleep", sudoersPath: "/etc/sudoers.d/batterymeter-odekake", label: "お出かけモード")
+    /// お出かけモードの状態。pmset -g の実行はメインスレッドを止めないよう別キューで行い、ここに反映する
+    private var sleepDisabled = false
+    private let pmsetQueue = DispatchQueue(label: "BatteryMeter.pmset.read")
     private var lastAppearanceName: NSAppearance.Name?
 
     private static func appearanceName(_ view: NSView) -> NSAppearance.Name? {
@@ -387,20 +442,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         }
 
-        // 残り時間の推定値は通知なしで変わるため定期更新も行う
+        // 残り時間の推定値は通知なしで変わるため定期更新も行う。
+        // お出かけモードはターミナル（odekake）やスマホからも切り替わるため、同じ間隔で読み直す
+        refreshSleepDisabled()
         timer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
+            self?.refreshSleepDisabled()
             self?.update()
+        }
+    }
+
+    private func refreshSleepDisabled() {
+        pmsetQueue.async { [weak self] in
+            let value = PmsetToggle.isSleepDisabled()
+            DispatchQueue.main.async {
+                guard let self, value != self.sleepDisabled else { return }
+                self.sleepDisabled = value
+                self.update()
+            }
         }
     }
 
     private func update() {
         guard let button = statusItem.button else { return }
         lastInfo = BatteryInfo.current(estimator: estimator)
+        lastInfo?.sleepDisabled = sleepDisabled
         if let info = lastInfo {
             button.image = StatusImageRenderer.render(info)
             button.title = ""
             let lowPowerLine = info.lowPowerMode ? ["低電力モード：オン"] : []
-            button.toolTip = (["残量：\(info.percent)%"] + info.detailLines + lowPowerLine).joined(separator: "\n")
+            let odekakeLine = info.sleepDisabled ? ["お出かけモード：オン（フタを閉じてもスリープしません）"] : []
+            button.toolTip = (["残量：\(info.percent)%"] + info.detailLines + lowPowerLine + odekakeLine).joined(separator: "\n")
         } else {
             button.image = nil
             button.title = "電池なし"
@@ -423,6 +494,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         lowPowerItem.target = self
         lowPowerItem.state = ProcessInfo.processInfo.isLowPowerModeEnabled ? .on : .off
         menu.addItem(lowPowerItem)
+
+        let odekakeItem = NSMenuItem(title: "お出かけモード（フタを閉じてもスリープしない）", action: #selector(toggleOdekake), keyEquivalent: "")
+        odekakeItem.target = self
+        odekakeItem.state = sleepDisabled ? .on : .off
+        menu.addItem(odekakeItem)
 
         let settings = NSMenuItem(title: "バッテリー設定を開く…", action: #selector(openBatterySettings), keyEquivalent: "")
         settings.target = self
@@ -450,16 +526,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func toggleLowPowerMode() {
-        let enable = !ProcessInfo.processInfo.isLowPowerModeEnabled
-        lowPower.set(enabled: enable) { [weak self] error in
+        toggle(lowPower, enable: !ProcessInfo.processInfo.isLowPowerModeEnabled)
+    }
+
+    @objc private func toggleOdekake() {
+        toggle(odekake, enable: !sleepDisabled)
+    }
+
+    private func toggle(_ target: PmsetToggle, enable: Bool) {
+        target.set(enabled: enable) { [weak self] error in
             if let error {
-                NSLog("BatteryMeter: low power mode toggle failed: \(error)")
+                NSLog("BatteryMeter: \(target.setting) toggle failed: \(error)")
                 let alert = NSAlert()
-                alert.messageText = "低電力モードを切り替えられませんでした"
+                alert.messageText = "\(target.label)を切り替えられませんでした"
                 alert.informativeText = error
                 NSApp.activate(ignoringOtherApps: true)
                 alert.runModal()
             }
+            self?.refreshSleepDisabled()
             self?.update()
         }
     }
