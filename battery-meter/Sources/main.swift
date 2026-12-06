@@ -261,26 +261,50 @@ enum StatusImageRenderer {
             .withSymbolConfiguration(config)
     }
 
+    /// 電池アイコン。外枠は SF Symbol（battery.0percent）を使い、中身は残量 % に比例した幅で描く。
+    /// 充電中・満充電は中央に稲妻を重ねる（稲妻の周囲を抜いて中身と区別する）
     private static func batteryIcon(_ info: BatteryInfo) -> NSImage? {
-        let name: String
-        if info.showsBolt {
-            name = "battery.100percent.bolt"
-        } else {
-            switch info.percent {
-            case 88...: name = "battery.100percent"
-            case 63..<88: name = "battery.75percent"
-            case 38..<63: name = "battery.50percent"
-            case 13..<38: name = "battery.25percent"
-            default: name = "battery.0percent"
+        let color: NSColor = info.lowPowerMode ? .systemYellow : .black  // 低電力モードは macOS 標準に合わせて黄色
+        let config = NSImage.SymbolConfiguration(pointSize: 15, weight: .regular)
+            .applying(.init(paletteColors: [color]))
+        guard let outline = NSImage(systemSymbolName: "battery.0percent", accessibilityDescription: "バッテリー")?
+            .withSymbolConfiguration(config) else { return nil }
+        let bolt = info.showsBolt
+            ? NSImage(systemSymbolName: "bolt.fill", accessibilityDescription: nil)?
+                .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 7.5, weight: .heavy)
+                    .applying(.init(paletteColors: [color])))
+            : nil
+        let size = outline.size
+        // battery.0percent（15pt, 26x13）の内側の空洞から 0.75pt 内側に寄せた領域
+        let fillArea = NSRect(x: 4.25, y: 3.75, width: 15, height: 5.5)
+        let ratio = CGFloat(min(max(info.percent, 0), 100)) / 100
+        let image = NSImage(size: size, flipped: false) { _ in
+            outline.draw(in: NSRect(origin: .zero, size: size))
+            if ratio > 0 {
+                // 1% でも見えるよう最小幅を 1pt にする
+                var rect = fillArea
+                rect.size.width = max(1, (fillArea.width * ratio).rounded(.toNearestOrAwayFromZero))
+                color.setFill()
+                NSBezierPath(roundedRect: rect, xRadius: 1.25, yRadius: 1.25).fill()
             }
+            if let bolt {
+                let b = NSRect(x: fillArea.midX - bolt.size.width / 2, y: (size.height - bolt.size.height) / 2,
+                               width: bolt.size.width, height: bolt.size.height)
+                // 稲妻の周囲 0.75pt を透明にして、中身の上でも輪郭が分かるようにする（外枠は削らない）
+                NSGraphicsContext.saveGraphicsState()
+                NSBezierPath(rect: fillArea).addClip()
+                for dx in [-0.75, 0, 0.75] {
+                    for dy in [-0.75, 0, 0.75] {
+                        bolt.draw(in: b.offsetBy(dx: dx, dy: dy), from: .zero, operation: .destinationOut, fraction: 1)
+                    }
+                }
+                NSGraphicsContext.restoreGraphicsState()
+                bolt.draw(in: b)
+            }
+            return true
         }
-        var config = NSImage.SymbolConfiguration(pointSize: 15, weight: .regular)
-        if info.lowPowerMode {
-            // macOS 標準の低電力モード表示に合わせて黄色にする
-            config = config.applying(.init(paletteColors: [.systemYellow]))
-        }
-        return NSImage(systemSymbolName: name, accessibilityDescription: "バッテリー")?
-            .withSymbolConfiguration(config)
+        image.accessibilityDescription = "バッテリー \(info.percent)%"
+        return image
     }
 }
 
