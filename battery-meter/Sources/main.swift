@@ -14,8 +14,8 @@ struct BatteryInfo {
 
     var percent: Int
     var state: State
-    /// minutes が macOS の推定値ではなく電流値からの自前計算かどうか
-    var isEstimated = false
+    /// minutes が macOS の推定値でない場合の出所（詳細表示の注記用）。nil = macOS の値
+    var estimateNote: String?
     var adapterWatts: Int?
     /// 低電力モードが現在有効か（「バッテリー使用時のみ」設定で電源接続中なら false）
     var lowPowerMode = false
@@ -47,10 +47,10 @@ struct BatteryInfo {
             // macOS が時間を返さない場合（計算中・電源接続中なのに放電している等）は
             // スマートバッテリーの電流値と容量から自前で計算する
             let raw = estimator.sample()
-            var estimated = false
+            var estimateNote: String?
             func orEstimate(_ m: Int?, _ fallback: Int?) -> Int? {
                 if let m { return m }
-                if fallback != nil { estimated = true }
+                if fallback != nil { estimateNote = raw?.note }
                 return fallback
             }
 
@@ -65,7 +65,7 @@ struct BatteryInfo {
                 state = .acNotCharging(minutes: orEstimate(nil, raw?.minutesToEmpty))
             }
             let watts = (IOPSCopyExternalPowerAdapterDetails()?.takeRetainedValue() as? [String: Any])?[kIOPSPowerAdapterWattsKey] as? Int
-            return BatteryInfo(percent: percent, state: state, isEstimated: estimated, adapterWatts: onAC ? watts : nil,
+            return BatteryInfo(percent: percent, state: state, estimateNote: estimateNote, adapterWatts: onAC ? watts : nil,
                                lowPowerMode: ProcessInfo.processInfo.isLowPowerModeEnabled)
         }
         return nil
@@ -107,7 +107,7 @@ struct BatteryInfo {
     /// メニュー内の詳細表示
     var detailLines: [String] {
         let adapter = adapterWatts.map { "電源：電源アダプタ（\($0)W）" } ?? "電源：電源アダプタ"
-        let note = isEstimated ? "（電流値から推定）" : ""
+        let note = estimateNote.map { "（\($0)）" } ?? ""
         switch state {
         case .discharging(let m):
             return ["電源：バッテリー", m.map { "残り稼働時間：\(Self.format($0))\(note)" } ?? "残り稼働時間：計算中…"]
@@ -131,10 +131,14 @@ struct BatteryInfo {
 /// macOS が時間を返さないため、その間も時間を表示する目的で使う。
 /// 瞬間の電流は負荷で数倍変動するため、直近 window 秒の平均を使い、
 /// minSpan 秒分のデータがたまるまでは結果を返さない（表示は「計算中」）。
+/// ただしスリープ復帰・電源抜き差しの直後は macOS が 1〜2 分ほど時間を返さない一方で、
+/// バッテリー本体の平均値（AvgTimeToEmpty / AvgTimeToFull）は有効なことが多いため、
+/// それが有効ならデータがたまるのを待たずに優先して使う。
 final class CurrentEstimator {
     struct Result {
         var minutesToEmpty: Int?
         var minutesToFull: Int?
+        var note: String?
     }
 
     private let minCurrent = 50.0       // mA。これ未満は誤差とみなし計算しない
@@ -158,11 +162,26 @@ final class CurrentEstimator {
             return nil
         }
 
-        guard let average = record(Double(amperage), at: now) else { return Result() }
-        if average < 0 {
-            return Result(minutesToEmpty: Int(Double(remaining) / -average * 60), minutesToFull: nil)
+        // 履歴は常に記録しておき、バッテリー本体の値が無効になったときにすぐ切り替えられるようにする
+        let average = record(Double(amperage), at: now)
+
+        // バッテリー本体の平均値。65535 は「無効」を表す
+        func batteryMinutes(_ key: String) -> Int? {
+            guard let m = prop(key) as? Int, m > 0, m < 65535 else { return nil }
+            return m
         }
-        return Result(minutesToEmpty: nil, minutesToFull: Int(Double(max(full - remaining, 0)) / average * 60))
+        if amperage < 0, let m = batteryMinutes("AvgTimeToEmpty") {
+            return Result(minutesToEmpty: m, minutesToFull: nil, note: "バッテリーの平均値")
+        }
+        if amperage > 0, let m = batteryMinutes("AvgTimeToFull") {
+            return Result(minutesToEmpty: nil, minutesToFull: m, note: "バッテリーの平均値")
+        }
+
+        guard let average else { return Result() }
+        if average < 0 {
+            return Result(minutesToEmpty: Int(Double(remaining) / -average * 60), minutesToFull: nil, note: "電流値から推定")
+        }
+        return Result(minutesToEmpty: nil, minutesToFull: Int(Double(max(full - remaining, 0)) / average * 60), note: "電流値から推定")
     }
 
     /// サンプルを記録し、十分なデータがあれば直近の平均電流を返す
